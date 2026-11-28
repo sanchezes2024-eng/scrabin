@@ -1,0 +1,1293 @@
+#!/bin/sh
+
+# ============================================================
+# Scrabin 1.3
+# Modular POSIX source package manager
+# Automatic GitHub recipe generation
+# Improved Makefile staging and Autotools detection
+# ============================================================
+
+VERSION="1.3"
+
+PREFIX="\${SCRABIN_PREFIX:-$HOME/scrabin-prefix}"
+BIN="$PREFIX/bin"
+SRC="$PREFIX/src"
+BUILD="$PREFIX/build"
+DB="$PREFIX/var/scrabin/db"
+RECEIPTS="$PREFIX/var/scrabin/receipts"
+TMP="$PREFIX/tmp"
+SHARE="$PREFIX/share/scrabin"
+RECIPES="$SHARE/recipes"
+
+OS_NAME=$(uname -s 2>/dev/null || printf unknown)
+IS_DARWIN=no
+[ "$OS_NAME" = Darwin ] && IS_DARWIN=yes
+
+export PREFIX
+
+mkdir -p "$BIN" "$SRC" "$BUILD" "$DB" "$RECEIPTS" "$TMP" "$RECIPES" ||
+    exit 1
+
+# ============================================================
+# Utilities
+# ============================================================
+
+say() {
+    printf '[scrabin] %s\n' "$*"
+}
+
+warn() {
+    printf '[scrabin] WARNING: %s\n' "$*" >&2
+}
+
+die() {
+    printf '[scrabin] ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+require_tool() {
+    command -v "$1" >/dev/null 2>&1 ||
+        die "Required tool not found: $1"
+}
+
+normalize_name() {
+    printf '%s' "\${1##*/}" |
+        tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
+
+package_installed() {
+    [ -f "$RECEIPTS/$1.receipt" ]
+}
+
+validate_package_name() {
+    case "$1" in
+        ""|*[!a-zA-Z0-9._+-]*)
+            die "Invalid package name: $1"
+            ;;
+    esac
+}
+
+# ============================================================
+# Default recipes
+# ============================================================
+
+write_default_recipes() {
+    write_recipe() {
+        recipe_name="$1"
+        recipe_data="$2"
+        recipe_file="$RECIPES/$recipe_name.recipe"
+
+        if [ ! -f "$recipe_file" ]; then
+            printf '%s\n' "$recipe_data" > "$recipe_file" ||
+                die "Could not create recipe $recipe_name"
+        fi
+    }
+
+    write_recipe m4 '
+source=gnu
+version=1.4.20
+dependencies=
+build=automatic
+'
+
+    write_recipe autoconf '
+source=gnu
+version=2.72
+dependencies=m4
+build=automatic
+'
+
+    write_recipe automake '
+source=gnu
+version=1.17
+dependencies=autoconf
+build=automatic
+'
+
+    write_recipe libevent '
+source=github
+repository=libevent/libevent
+dependencies=
+build=cmake
+'
+
+    write_recipe tmux '
+source=github
+repository=tmux/tmux
+dependencies=automake,libevent
+build=automatic
+configure_args=--disable-utf8proc --disable-jemalloc
+'
+
+    write_recipe fmt '
+source=github
+repository=fmtlib/fmt
+dependencies=
+build=cmake
+'
+
+    write_recipe oksh '
+source=github
+repository=ibara/oksh
+dependencies=
+build=automatic
+'
+
+    write_recipe pfetch '
+source=github
+repository=dylanaraps/pfetch
+dependencies=
+build=automatic
+'
+
+    write_recipe tree '
+source=github
+repository=Old-Man-Programmer/tree
+dependencies=
+build=automatic
+'
+}
+
+write_default_recipes
+
+# ============================================================
+# Automatic recipe generation
+# ============================================================
+
+discover_github_repository() {
+    requested_name="$1"
+    output_file="$TMP/scrabin-github-search-$requested_name-$$.json"
+
+    require_tool curl
+    require_tool python3
+
+    say "Searching GitHub for repository: $requested_name"
+
+    curl -fsSL \
+        --get \
+        --data-urlencode "q=$requested_name in:name" \
+        --data-urlencode "sort=stars" \
+        --data-urlencode "order=desc" \
+        --data-urlencode "per_page=30" \
+        -H "Accept: application/vnd.github+json" \
+        -H "User-Agent: Scrabin-Package-Manager" \
+        "https://api.github.com/search/repositories" \
+        -o "$output_file" ||
+        die "GitHub search failed. Check your connection or API rate limit."
+
+    repository=$(
+        python3 - "$output_file" "$requested_name" <<'PY'
+import json
+import sys
+
+filename, requested = sys.argv[1:3]
+
+try:
+    with open(filename, encoding="utf-8") as f:
+        data = json.load(f)
+
+    for item in data.get("items", []):
+        if item.get("name", "").lower() == requested.lower():
+            print(item["full_name"])
+            break
+except Exception:
+    sys.exit(1)
+PY
+    )
+
+    rm -f "$output_file"
+
+    [ -n "$repository" ] ||
+        die "No exact GitHub repository-name match found for $requested_name"
+
+    printf '%s\n' "$repository"
+}
+
+detect_build_system() {
+    source_dir="$1"
+
+    if [ -f "$source_dir/CMakeLists.txt" ]; then
+        printf 'cmake\n'
+    elif [ -f "$source_dir/meson.build" ]; then
+        printf 'meson\n'
+    elif [ -f "$source_dir/Cargo.toml" ]; then
+        printf 'cargo\n'
+    elif [ -f "$source_dir/go.mod" ]; then
+        printf 'go\n'
+    elif [ -f "$source_dir/configure" ]; then
+        printf 'configure\n'
+    elif [ -f "$source_dir/autogen.sh" ] ||
+         [ -f "$source_dir/bootstrap" ] ||
+         [ -f "$source_dir/configure.ac" ] ||
+         [ -f "$source_dir/configure.in" ]; then
+        printf 'configure\n'
+    elif [ -f "$source_dir/Makefile" ] ||
+         [ -f "$source_dir/makefile" ]; then
+        printf 'make\n'
+    else
+        printf 'automatic\n'
+    fi
+}
+
+generate_recipe() {
+    requested="$1"
+    recipe_file="$RECIPES/$requested.recipe"
+    inspection_dir="$TMP/scrabin-inspect-$requested-$$"
+
+    [ -f "$recipe_file" ] && return 0
+
+    validate_package_name "$requested"
+    require_tool git
+
+    say "No recipe exists for $requested."
+    say "Generating a recipe automatically."
+
+    repository=$(discover_github_repository "$requested")
+
+    say "Found GitHub repository: $repository"
+
+    rm -rf "$inspection_dir"
+
+    git clone --depth 1 \
+        "https://github.com/$repository.git" \
+        "$inspection_dir" ||
+        die "Could not inspect repository $repository"
+
+    [ -d "$inspection_dir" ] ||
+        die "Inspection directory was not created"
+
+    build_system=$(detect_build_system "$inspection_dir")
+
+    say "Detected build system: $build_system"
+
+    temporary_recipe="$recipe_file.tmp.$$"
+
+    {
+        printf '%s\n' "source=github"
+        printf '%s\n' "repository=$repository"
+        printf '%s\n' "dependencies="
+        printf '%s\n' "build=$build_system"
+    } > "$temporary_recipe" ||
+        die "Could not write generated recipe"
+
+    mv "$temporary_recipe" "$recipe_file" ||
+        die "Could not save generated recipe"
+
+    rm -rf "$inspection_dir"
+
+    say "Generated recipe: $recipe_file"
+    warn "Dependencies were not inferred automatically. Review the recipe if external libraries are required."
+}
+
+ensure_recipe() {
+    requested=$(normalize_name "$1")
+
+    validate_package_name "$requested"
+
+    if [ ! -f "$RECIPES/$requested.recipe" ]; then
+        generate_recipe "$requested"
+    fi
+
+    [ -f "$RECIPES/$requested.recipe" ] ||
+        die "Recipe generation failed for $requested"
+}
+
+# ============================================================
+# Recipe loading
+# ============================================================
+
+load_recipe() {
+    RECIPE_SOURCE=""
+    RECIPE_REPOSITORY=""
+    RECIPE_VERSION=""
+    RECIPE_DEPENDENCIES=""
+    RECIPE_BUILD="automatic"
+    RECIPE_CONFIGURE_ARGS=""
+
+    recipe_file="$RECIPES/$1.recipe"
+
+    [ -f "$recipe_file" ] ||
+        die "No recipe found for $1"
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ""|\#*) continue ;;
+        esac
+
+        key=\${line%%=*}
+        value=\${line#*=}
+
+        [ "$key" != "$line" ] ||
+            die "Invalid recipe line in $recipe_file: $line"
+
+        case "$key" in
+            source) RECIPE_SOURCE="$value" ;;
+            repository) RECIPE_REPOSITORY="$value" ;;
+            version) RECIPE_VERSION="$value" ;;
+            dependencies) RECIPE_DEPENDENCIES="$value" ;;
+            build) RECIPE_BUILD="$value" ;;
+            configure_args) RECIPE_CONFIGURE_ARGS="$value" ;;
+            *)
+                warn "Unknown recipe field: $key"
+                ;;
+        esac
+    done < "$recipe_file"
+
+    case "$RECIPE_SOURCE" in
+        github|gnu) ;;
+        *)
+            die "Invalid or missing source type in $recipe_file"
+            ;;
+    esac
+
+    if [ "$RECIPE_SOURCE" = github ] &&
+       [ -z "$RECIPE_REPOSITORY" ]; then
+        die "Missing repository in $recipe_file"
+    fi
+
+    if [ "$RECIPE_SOURCE" = gnu ] &&
+       [ -z "$RECIPE_VERSION" ]; then
+        die "Missing GNU version in $recipe_file"
+    fi
+}
+
+# ============================================================
+# Dependency tree validation
+# ============================================================
+
+validate_dependency_tree() (
+    package_name="$1"
+    chain="$2"
+
+    case ":$chain:" in
+        *":$package_name:"*)
+            die "Dependency cycle detected: $chain:$package_name"
+            ;;
+    esac
+
+    ensure_recipe "$package_name"
+    load_recipe "$package_name"
+
+    dependencies_to_check="$RECIPE_DEPENDENCIES"
+    next_chain="\${chain:+$chain:}$package_name"
+
+    if [ -n "$dependencies_to_check" ]; then
+        old_ifs=$IFS
+        IFS=,
+
+        for dependency_name in $dependencies_to_check; do
+            [ -n "$dependency_name" ] || continue
+
+            dependency_name=$(normalize_name "$dependency_name")
+            validate_package_name "$dependency_name"
+
+            say "Checking dependency: $dependency_name"
+
+            validate_dependency_tree \
+                "$dependency_name" \
+                "$next_chain"
+        done
+
+        IFS=$old_ifs
+    fi
+)
+
+check_package() {
+    name=$(normalize_name "$1")
+
+    [ -n "$name" ] ||
+        die "No package specified"
+
+    say "Checking dependency tree for $name"
+
+    validate_dependency_tree "$name" ""
+
+    say "All recipes and dependencies are valid."
+}
+
+# ============================================================
+# Build environment
+# ============================================================
+
+discover_aclocal_paths() {
+    result=""
+
+    add_path() {
+        candidate="$1"
+        [ -d "$candidate" ] || return 0
+
+        case ":$result:" in
+            *":$candidate:"*) return 0 ;;
+        esac
+
+        if [ -n "$result" ]; then
+            result="$result:$candidate"
+        else
+            result="$candidate"
+        fi
+    }
+
+    old_ifs=$IFS
+    IFS=:
+
+    for candidate in \${ACLOCAL_PATH:-}; do
+        [ -n "$candidate" ] && add_path "$candidate"
+    done
+
+    IFS=$old_ifs
+
+    add_path "$PREFIX/share/aclocal"
+    add_path "$PREFIX/lib/aclocal"
+    add_path /opt/homebrew/share/aclocal
+    add_path /opt/homebrew/lib/aclocal
+    add_path /usr/local/share/aclocal
+    add_path /usr/local/lib/aclocal
+    add_path /usr/share/aclocal
+
+    printf '%s\n' "$result"
+}
+
+setup_environment() {
+    PATH="$BIN:$PREFIX/sbin:$PATH"
+    export PATH
+
+    PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig\${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export PKG_CONFIG_PATH
+
+    CMAKE_PREFIX_PATH="$PREFIX\${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+    export CMAKE_PREFIX_PATH
+
+    CPPFLAGS="-I$PREFIX/include \${CPPFLAGS:-}"
+    export CPPFLAGS
+
+    LDFLAGS="-L$PREFIX/lib \${LDFLAGS:-}"
+
+    if [ "$IS_DARWIN" = yes ]; then
+        LDFLAGS="$LDFLAGS -Wl,-rpath,$PREFIX/lib"
+
+        DYLD_LIBRARY_PATH="$PREFIX/lib\${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+        export DYLD_LIBRARY_PATH
+    fi
+
+    export LDFLAGS
+
+    for tool in m4 autoconf automake aclocal autoheader \
+                autoreconf autopoint; do
+        if [ -x "$BIN/$tool" ]; then
+            variable=$(printf '%s' "$tool" | tr 'a-z-' 'A-Z_')
+            eval "$variable=\$BIN/$tool"
+            export "$variable"
+        fi
+    done
+
+    if [ -x "$BIN/m4" ]; then
+        M4="$BIN/m4"
+        export M4
+
+        M4PATH="$PREFIX/share/autoconf:$PREFIX/share/autoconf/m4sugar:$PREFIX/share/autoconf/m4sh:$PREFIX/share/aclocal\${M4PATH:+:$M4PATH}"
+        export M4PATH
+    fi
+
+    ACLOCAL_PATH=$(discover_aclocal_paths)
+    export ACLOCAL_PATH
+}
+
+setup_environment
+
+# ============================================================
+# Help
+# ============================================================
+
+usage() {
+    cat <<EOF
+Scrabin $VERSION
+
+Usage:
+  scrabin install PACKAGE
+  scrabin check PACKAGE
+  scrabin remove PACKAGE
+  scrabin list
+  scrabin info PACKAGE
+  scrabin recipe PACKAGE
+  scrabin recipes
+  scrabin self-install
+  scrabin self-remove
+  scrabin version
+  scrabin help
+
+Environment:
+  SCRABIN_PREFIX  Installation prefix
+
+Recipe directory:
+  $RECIPES
+
+Examples:
+  scrabin install m4
+  scrabin install tree
+  scrabin install tmux
+  scrabin install netsurf
+  scrabin check netsurf
+
+Unknown packages:
+  Scrabin searches GitHub, inspects the project,
+  generates a recipe, and saves it automatically.
+
+Generated recipes do not automatically know every
+external dependency. Review them when necessary.
+EOF
+}
+
+# ============================================================
+# Source downloading
+# ============================================================
+
+download_gnu() {
+    name="$1"
+    version="$2"
+
+    archive="$name-$version.tar.xz"
+    destination="$SRC/$name"
+    extracted="$SRC/$name-$version"
+
+    require_tool curl
+    require_tool tar
+
+    rm -rf "$destination" "$extracted"
+
+    say "Downloading GNU $name $version"
+
+    curl -fL "https://ftp.gnu.org/gnu/$name/$archive" \
+        -o "$TMP/$archive" ||
+        die "Could not download GNU $name"
+
+    tar -xf "$TMP/$archive" -C "$SRC" ||
+        die "Could not extract GNU $name"
+
+    [ -d "$extracted" ] ||
+        die "Expected directory not found: $extracted"
+
+    mv "$extracted" "$destination" ||
+        die "Could not prepare GNU source"
+}
+
+download_github() {
+    name="$1"
+    repository="$2"
+    destination="$SRC/$name"
+
+    require_tool git
+
+    if [ -d "$destination/.git" ]; then
+        say "Updating source: $repository"
+
+        (
+            cd "$destination" || exit 1
+            git pull --ff-only
+        ) || die "Could not update $name"
+    else
+        rm -rf "$destination"
+
+        say "Cloning source: $repository"
+
+        git clone "https://github.com/$repository.git" "$destination" ||
+            die "Could not clone $repository"
+    fi
+}
+
+download_source() {
+    case "$RECIPE_SOURCE" in
+        gnu)
+            download_gnu "$1" "$RECIPE_VERSION"
+            ;;
+        github)
+            download_github "$1" "$RECIPE_REPOSITORY"
+            ;;
+    esac
+}
+
+# ============================================================
+# Dependency resolver
+# ============================================================
+
+resolve_dependencies() {
+    dependencies="$1"
+
+    [ -n "$dependencies" ] || return 0
+
+    old_ifs=$IFS
+    IFS=,
+
+    for dependency in $dependencies; do
+        [ -n "$dependency" ] || continue
+
+        dependency=$(normalize_name "$dependency")
+
+        say "Resolving dependency: $dependency"
+
+        install_package "$dependency" ||
+            die "Could not resolve dependency $dependency"
+    done
+
+    IFS=$old_ifs
+}
+
+# ============================================================
+# Lock management
+# ============================================================
+
+cleanup_stale_locks() {
+    for lock in "$DB"/*.building; do
+        [ -f "$lock" ] || continue
+
+        owner=$(sed -n '1p' "$lock")
+
+        case "$owner" in
+            ""|*[!0-9]*)
+                rm -f "$lock"
+                ;;
+            *)
+                if ! kill -0 "$owner" 2>/dev/null; then
+                    rm -f "$lock"
+                fi
+                ;;
+        esac
+    done
+}
+
+# ============================================================
+# Autotools
+# ============================================================
+
+bootstrap_autotools() {
+    setup_environment
+
+    if [ -x ./configure ]; then
+        say "Existing configure script found; skipping bootstrap"
+        return 0
+    fi
+
+    if [ -f autogen.sh ]; then
+        require_tool aclocal
+        require_tool automake
+        require_tool autoreconf
+
+        say "Running Autotools autogen.sh"
+
+        sh ./autogen.sh ||
+            die "autogen.sh failed"
+
+        return 0
+    fi
+
+    if [ -f bootstrap ]; then
+        say "Running Autotools bootstrap"
+
+        sh ./bootstrap ||
+            die "bootstrap failed"
+
+        return 0
+    fi
+
+    if [ -f configure.ac ] || [ -f configure.in ]; then
+        require_tool autoreconf
+
+        say "Running autoreconf"
+
+        autoreconf -fi ||
+            die "autoreconf failed"
+    fi
+}
+
+# ============================================================
+# Build adapters
+# ============================================================
+
+build_cmake() {
+    source_dir="$1"
+    stage="$2"
+
+    require_tool cmake
+
+    mkdir -p "$source_dir/build-scrabin"
+
+    cd "$source_dir/build-scrabin" ||
+        die "Cannot enter CMake build directory"
+
+    cmake .. \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH="$PREFIX" \
+        -DCMAKE_INSTALL_RPATH="$PREFIX/lib" \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON ||
+        die "CMake configuration failed"
+
+    cmake --build . --parallel ||
+        die "CMake compilation failed"
+
+    DESTDIR="$stage" cmake --install . ||
+        die "CMake installation failed"
+}
+
+build_meson() {
+    source_dir="$1"
+    stage="$2"
+
+    require_tool meson
+    require_tool ninja
+
+    cd "$source_dir" || die "Cannot enter source directory"
+
+    meson setup build-scrabin \
+        --prefix="$PREFIX" \
+        --libdir=lib \
+        --buildtype=release ||
+        die "Meson configuration failed"
+
+    meson compile -C build-scrabin ||
+        die "Meson compilation failed"
+
+    DESTDIR="$stage" meson install -C build-scrabin ||
+        die "Meson installation failed"
+}
+
+build_configure() {
+    source_dir="$1"
+    stage="$2"
+
+    require_tool make
+
+    cd "$source_dir" || die "Cannot enter source directory"
+
+    setup_environment
+
+    say "Configuring package"
+
+    ./configure --prefix="$PREFIX" $RECIPE_CONFIGURE_ARGS ||
+        die "Configure failed"
+
+    make ||
+        die "Compilation failed"
+
+    DESTDIR="$stage" make install ||
+        die "Staged installation failed"
+}
+
+# ------------------------------------------------------------
+# Make adapter
+#
+# Supports conventional DESTDIR staging and projects such
+# as Old-Man-Programmer/tree, which define DESTDIR as their
+# actual binary installation directory.
+# ------------------------------------------------------------
+
+build_make() {
+    source_dir="$1"
+    stage="$2"
+
+    require_tool make
+
+    cd "$source_dir" || die "Cannot enter source directory"
+
+    make PREFIX="$PREFIX" ||
+        die "Make compilation failed"
+
+    if [ ! -f Makefile ] && [ ! -f makefile ]; then
+        die "Makefile disappeared before installation"
+    fi
+
+    makefile="Makefile"
+    [ -f "$makefile" ] || makefile="makefile"
+
+    if grep -Eq '^[[:space:]]*DESTDIR[[:space:]]*[:?+]?=' "$makefile" &&
+       grep -Eq '^[[:space:]]*MANDIR[[:space:]]*[:?+]?=' "$makefile"; then
+
+        say "Detected nonstandard Makefile DESTDIR layout"
+
+        mkdir -p "$stage$PREFIX/bin" "$stage$PREFIX/man"
+
+        DESTDIR="$stage$PREFIX/bin" \
+        MANDIR="$stage$PREFIX/man" \
+            make PREFIX="$PREFIX" install ||
+            die "Make installation failed"
+
+    else
+        mkdir -p "$stage"
+
+        DESTDIR="$stage" \
+            make PREFIX="$PREFIX" install ||
+            die "Make installation failed"
+    fi
+}
+
+build_cargo() {
+    source_dir="$1"
+    stage="$2"
+
+    require_tool cargo
+
+    cd "$source_dir" || die "Cannot enter source directory"
+
+    cargo build --release ||
+        die "Cargo compilation failed"
+
+    mkdir -p "$stage$PREFIX/bin"
+
+    [ -d target/release ] ||
+        die "Cargo output directory missing"
+
+    found=no
+
+    for file in target/release/*; do
+        [ -f "$file" ] || continue
+        [ -x "$file" ] || continue
+
+        case "$file" in
+            *.d|*.rlib|*.rmeta) continue ;;
+        esac
+
+        cp "$file" "$stage$PREFIX/bin/" ||
+            die "Could not stage Cargo executable"
+
+        found=yes
+    done
+
+    [ "$found" = yes ] ||
+        die "No Cargo executables found"
+}
+
+build_go() {
+    source_dir="$1"
+    stage="$2"
+    name="$3"
+
+    require_tool go
+
+    cd "$source_dir" || die "Cannot enter source directory"
+
+    mkdir -p "$stage$PREFIX/bin"
+
+    go build -o "$stage$PREFIX/bin/$name" . ||
+        die "Go compilation failed"
+}
+
+build_standalone() {
+    source_dir="$1"
+    stage="$2"
+    name="$3"
+
+    mkdir -p "$stage$PREFIX/bin"
+
+    if [ -f "$source_dir/$name" ]; then
+        cp "$source_dir/$name" "$stage$PREFIX/bin/$name"
+    elif [ -f "$source_dir/$name.sh" ]; then
+        cp "$source_dir/$name.sh" "$stage$PREFIX/bin/$name"
+    else
+        die "Standalone executable not found"
+    fi
+
+    chmod 755 "$stage$PREFIX/bin/$name"
+}
+
+# ============================================================
+# Build-system selection
+# ============================================================
+
+build_package() {
+    name="$1"
+    source_dir="$2"
+    stage="$3"
+
+    say "Preparing build for $name"
+
+    setup_environment
+
+    cd "$source_dir" ||
+        die "Cannot enter source directory"
+
+    build_system="$RECIPE_BUILD"
+
+    if [ "$build_system" = automatic ]; then
+        build_system=$(detect_build_system "$source_dir")
+    fi
+
+    say "Selected build system: $build_system"
+
+    case "$build_system" in
+        cmake)
+            build_cmake "$source_dir" "$stage"
+            ;;
+        meson)
+            build_meson "$source_dir" "$stage"
+            ;;
+        configure)
+            [ -f configure ] || bootstrap_autotools
+            [ -f configure ] || die "configure script missing"
+            build_configure "$source_dir" "$stage"
+            ;;
+        make)
+            build_make "$source_dir" "$stage"
+            ;;
+        cargo)
+            build_cargo "$source_dir" "$stage"
+            ;;
+        go)
+            build_go "$source_dir" "$stage" "$name"
+            ;;
+        standalone)
+            build_standalone "$source_dir" "$stage" "$name"
+            ;;
+        *)
+            die "Unknown build adapter: $build_system"
+            ;;
+    esac
+}
+
+# ============================================================
+# macOS runtime path repair
+# ============================================================
+
+repair_macos_rpaths() {
+    stage="$1"
+
+    [ "$IS_DARWIN" = yes ] || return 0
+
+    command -v install_name_tool >/dev/null 2>&1 || return 0
+    command -v file >/dev/null 2>&1 || return 0
+
+    [ -d "$stage$PREFIX" ] || return 0
+
+    find "$stage$PREFIX" -type f -print |
+    while IFS= read -r candidate; do
+        description=$(file "$candidate" 2>/dev/null)
+
+        case "$description" in
+            *Mach-O*)
+                if ! otool -l "$candidate" 2>/dev/null |
+                    grep -F "$PREFIX/lib" >/dev/null 2>&1; then
+                    install_name_tool -add_rpath "$PREFIX/lib" \
+                        "$candidate" 2>/dev/null ||
+                        warn "Could not add rpath: $candidate"
+                fi
+                ;;
+        esac
+    done
+}
+
+# ============================================================
+# Staged installation and receipts
+# ============================================================
+
+install_staged_files() {
+    name="$1"
+    stage="$2"
+
+    staged_prefix="$stage$PREFIX"
+    receipt="$RECEIPTS/$name.receipt"
+
+    [ -d "$staged_prefix" ] ||
+        die "Package did not install into the staging prefix"
+
+    repair_macos_rpaths "$stage"
+
+    : > "$receipt"
+
+    find "$staged_prefix" \( -type f -o -type l \) -print |
+    while IFS= read -r file; do
+        relative=\${file#"$stage"}
+        destination="$relative"
+
+        mkdir -p "$(dirname "$destination")" || exit 1
+
+        if [ -L "$file" ]; then
+            cp -P "$file" "$destination" || exit 1
+        else
+            cp -p "$file" "$destination" || exit 1
+        fi
+
+        printf '%s\n' "\${destination#"$PREFIX"/}" >> "$receipt" ||
+            exit 1
+    done || die "Could not install staged files"
+
+    if [ ! -s "$receipt" ]; then
+        rm -f "$receipt"
+        die "No files were installed"
+    fi
+
+    sort -u "$receipt" -o "$receipt" ||
+        die "Could not sort receipt"
+
+    printf '%s\n' "$name" > "$DB/$name"
+
+    say "Created installation receipt for $name"
+}
+
+# ============================================================
+# Package installation
+# ============================================================
+
+install_package() (
+    package="$1"
+
+    [ -n "$package" ] ||
+        die "No package specified"
+
+    name=$(normalize_name "$package")
+    validate_package_name "$name"
+
+    case ":\${SCRABIN_DEP_CHAIN:-}:" in
+        *":$name:"*)
+            die "Dependency cycle detected involving $name"
+            ;;
+    esac
+
+    SCRABIN_DEP_CHAIN="\${SCRABIN_DEP_CHAIN:+$SCRABIN_DEP_CHAIN:}$name"
+    export SCRABIN_DEP_CHAIN
+
+    if package_installed "$name"; then
+        say "$name is already installed."
+        exit 0
+    fi
+
+    ensure_recipe "$name"
+    load_recipe "$name"
+
+    cleanup_stale_locks
+
+    lock="$DB/$name.building"
+
+    if [ -f "$lock" ]; then
+        owner=$(sed -n '1p' "$lock")
+
+        case "$owner" in
+            ""|*[!0-9]*)
+                rm -f "$lock"
+                ;;
+            *)
+                if kill -0 "$owner" 2>/dev/null; then
+                    die "$name is already being installed"
+                fi
+                rm -f "$lock"
+                ;;
+        esac
+    fi
+
+    (umask 077; set -C; printf '%s\n' "$$" > "$lock") 2>/dev/null ||
+        die "Could not acquire package lock"
+
+    stage="$BUILD/.scrabin-stage-$name-$$"
+
+    cleanup_install() {
+        rm -f "$lock"
+        rm -rf "$stage"
+    }
+
+    trap 'cleanup_install' 0
+    trap 'exit 1' HUP INT TERM
+
+    say "Validating dependency tree for $name"
+
+    validate_dependency_tree "$name" ""
+
+    load_recipe "$name"
+
+    resolve_dependencies "$RECIPE_DEPENDENCIES"
+
+    load_recipe "$name"
+
+    download_source "$name"
+
+    source_dir="$SRC/$name"
+
+    [ -d "$source_dir" ] ||
+        die "Source directory missing"
+
+    rm -rf "$stage"
+    mkdir -p "$stage"
+
+    build_package "$name" "$source_dir" "$stage"
+
+    install_staged_files "$name" "$stage"
+
+    say "Successfully installed $name."
+)
+
+# ============================================================
+# Package removal
+# ============================================================
+
+remove_package() {
+    name=$(normalize_name "$1")
+    receipt="$RECEIPTS/$name.receipt"
+
+    [ -f "$receipt" ] ||
+        die "No installation receipt found for $name"
+
+    say "Removing installed files for $name"
+
+    while IFS= read -r relative; do
+        [ -n "$relative" ] || continue
+
+        case "$relative" in
+            /*|..|../*|*/../*|*/..)
+                warn "Skipping unsafe receipt path: $relative"
+                continue
+                ;;
+        esac
+
+        rm -f "$PREFIX/$relative"
+    done < "$receipt"
+
+    rm -f "$receipt" "$DB/$name"
+    rm -rf "$SRC/$name"
+
+    find "$PREFIX" -depth -type d -empty \
+        -exec rmdir {} \; 2>/dev/null
+
+    say "Removed $name."
+}
+
+# ============================================================
+# Package information
+# ============================================================
+
+list_packages() {
+    printf 'Installed Scrabin packages:\n'
+
+    for entry in "$DB"/*; do
+        [ -f "$entry" ] || continue
+
+        case "$entry" in
+            *.building) continue ;;
+        esac
+
+        basename "$entry"
+    done
+}
+
+package_info() {
+    name=$(normalize_name "$1")
+
+    if package_installed "$name"; then
+        printf 'Package: %s\n' "$name"
+        printf 'Status: installed\n' "$RECEIPTS/$name.receipt"
+        printf 'Source: %s\n' "$SRC/$name"
+    else
+        printf 'Package: %s\nStatus: not installed\n' "$name"
+    fi
+}
+
+show_recipe() {
+    name=$(normalize_name "$1")
+    recipe_file="$RECIPES/$name.recipe"
+
+    [ -f "$recipe_file" ] ||
+        die "Recipe not found: $name"
+
+    printf 'Recipe: %s\n' "$name"
+    cat "$recipe_file"
+}
+
+list_recipes() {
+    printf 'Available Scrabin recipes:\n'
+
+    for recipe in "$RECIPES"/*.recipe; do
+        [ -f "$recipe" ] || continue
+        basename "$recipe" .recipe
+    done
+}
+
+# ============================================================
+# Self-management
+# ============================================================
+
+self_install() {
+    script="$0"
+
+    mkdir -p "$BIN" "$RECIPES"
+
+    cp "$script" "$BIN/scrabin" ||
+        die "Could not install Scrabin"
+
+    chmod 755 "$BIN/scrabin"
+
+    write_default_recipes
+
+    say "Installed Scrabin $VERSION into $BIN/scrabin"
+    say "Recipes: $RECIPES"
+}
+
+self_remove() {
+    rm -f "$BIN/scrabin"
+    say "Removed Scrabin."
+}
+
+# ============================================================
+# Command dispatcher
+# ============================================================
+
+command_name="\${1:-help}"
+
+case "$command_name" in
+    install)
+        [ -n "\${2:-}" ] ||
+            die "Usage: scrabin install PACKAGE"
+
+        install_package "$2"
+        ;;
+
+    check)
+        [ -n "\${2:-}" ] ||
+            die "Usage: scrabin check PACKAGE"
+
+        check_package "$2"
+        ;;
+
+    remove)
+        [ -n "\${2:-}" ] ||
+            die "Usage: scrabin remove PACKAGE"
+
+        remove_package "$2"
+        ;;
+
+    list)
+        list_packages
+        ;;
+
+    info)
+        [ -n "\${2:-}" ] ||
+            die "Usage: scrabin info PACKAGE"
+
+        package_info "$2"
+        ;;
+
+    recipe)
+        [ -n "\${2:-}" ] ||
+            die "Usage: scrabin recipe PACKAGE"
+
+        show_recipe "$2"
+        ;;
+
+    recipes)
+        list_recipes
+        ;;
+
+    self-install)
+        self_install
+        ;;
+
+    self-remove)
+        self_remove
+        ;;
+
+    version|-v|--version)
+        printf 'Scrabin %s\n' "$VERSION"
+        ;;
+
+    help|-h|--help)
+        usage
+        ;;
+
+    *)
+        die "Unknown command: $command_name"
+        ;;
+esac
